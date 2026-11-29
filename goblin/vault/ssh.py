@@ -1,12 +1,15 @@
-"""Run one command on a lab host over SSH with a vault key.
+"""Run one command on a lab host over SSH with whatever secret the vault holds for it.
 
-Host keys are pinned in <data>/ssh/known_hosts (StrictHostKeyChecking=yes): a host that isn't
-pinned is refused, not trusted on first use. Pin a host as root: `goblin-vault pin-host ID`.
-The private key exists on disk only for the length of the call, in a mode-600 temp file.
+A private key is the identity file. Any other secret (a password, an API token) is the SSH
+password, handed over through SSH_ASKPASS so it never appears on the command line. Host keys
+are pinned in <data>/ssh/known_hosts (StrictHostKeyChecking=yes): a host that isn't pinned is
+refused, not trusted on first use. Pin a host as root: `goblin-vault pin-host ID`.
+The secret exists on disk only for the length of the call, in a mode-600 temp file.
 """
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -45,31 +48,70 @@ def pin_host(data: Path, host: str, port: int = 22) -> str:
     return keys
 
 
-def run(data: Path, target: dict, cred: dict, command: str, timeout: int = 120) -> dict:
-    if cred["kind"] != "ssh_private_key":
-        raise VaultError(f"credential {cred['id']} is not an SSH key")
+def _user(target: dict, cred: dict) -> str:
+    user = (cred.get("fields") or {}).get("username") or target.get("user") or "root"
+    return user.split("@", 1)[0] if "@" in user else user
+
+
+def _argv(data: Path, target: dict, user: str) -> list[str]:
     host, port = target["host"], int(target.get("port") or 22)
-    user = cred["fields"].get("username") or target.get("user") or "root"
-    if "@" in user:
-        user = user.split("@", 1)[0]
+    return ["ssh", "-p", str(port), "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={known_hosts(data)}", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=10",
+            f"{user}@{host}"]
+
+
+def _secret_file(prefix: str, text: str) -> str:
+    """A mode-600 file holding the secret. OpenSSH strips one trailing newline from askpass."""
+    fd, path = tempfile.mkstemp(prefix=prefix)
+    os.fchmod(fd, 0o600)
+    os.write(fd, (text if text.endswith("\n") else text + "\n").encode())
+    os.close(fd)
+    return path
+
+
+def _invoke(argv: list[str], timeout: int, env: dict | None = None) -> dict:
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired as e:
+        raise VaultError(f"timed out after {timeout}s") from e
+    return {"exit_code": p.returncode, "stdout": p.stdout, "stderr": p.stderr}
+
+
+def run(data: Path, target: dict, cred: dict, command: str, timeout: int = 120) -> dict:
+    secret = secret_of(cred)
+    if not secret:
+        raise VaultError(f"credential {cred['id']} has no secret")
+    host, port = target["host"], int(target.get("port") or 22)
     if not is_pinned(data, host, port):
         raise VaultError(f"{host} is not pinned; as root run: goblin-vault pin-host {target['id']}")
-    key = secret_of(cred)
-    fd, key_path = tempfile.mkstemp(prefix="goblin-key-")
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, (key if key.endswith("\n") else key + "\n").encode())
-        os.close(fd)
-        argv = ["ssh", "-i", key_path, "-p", str(port), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                "-o", f"UserKnownHostsFile={known_hosts(data)}", "-o", "GlobalKnownHostsFile=/dev/null",
-                "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10", f"{user}@{host}", command]
+    user = _user(target, cred)
+    argv = _argv(data, target, user)
+    if cred.get("kind") == "ssh_private_key":
+        key_path = _secret_file("goblin-key-", secret)
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired as e:
-            raise VaultError(f"timed out after {timeout}s") from e
-        return {"exit_code": p.returncode, "stdout": p.stdout, "stderr": p.stderr}
+            argv[1:1] = ["-i", key_path, "-o", "BatchMode=yes"]
+            return _invoke([*argv, command], timeout)
+        finally:
+            Path(key_path).unlink(missing_ok=True)
+    secret_path = _secret_file("goblin-secret-", secret)
+    fd, ask = tempfile.mkstemp(prefix="goblin-ask-")
+    try:
+        os.fchmod(fd, 0o700)
+        os.write(fd, f"#!/bin/sh\nexec cat {shlex.quote(secret_path)}\n".encode())
+        os.close(fd)
+        argv[1:1] = ["-o", "BatchMode=no", "-o", "PubkeyAuthentication=no",
+                     "-o", "PreferredAuthentications=keyboard-interactive,password",
+                     "-o", "NumberOfPasswordPrompts=1"]
+        env = os.environ.copy()
+        env["SSH_ASKPASS"] = ask
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env.pop("SSH_AUTH_SOCK", None)
+        return _invoke([*argv, command], timeout, env)
     finally:
-        Path(key_path).unlink(missing_ok=True)
+        Path(secret_path).unlink(missing_ok=True)
+        Path(ask).unlink(missing_ok=True)
 
 
 def allowed(target: dict, command: str, full_access: bool) -> bool:

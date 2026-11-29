@@ -197,6 +197,30 @@ def test_mcp_lists_tools_without_a_vault(cfg):
     assert mcp.handle(cfg, {"method": "notifications/initialized"}, "test", "s") is None
 
 
+def test_purge_clears_the_transcript_and_seat_memory(cfg):
+    room = Room(cfg)
+    r = room.create("keep this brief", ["gpt"])
+    room.rooms.append(r["id"], {"role": "user", "author_id": "you", "text": "secret"})
+    sess = room.rooms.dir / f"{r['id']}.cli-sessions.json"
+    sess.write_text('{"gpt": "abc"}')
+    room.rooms.set_status(r["id"], "thinking")
+    with pytest.raises(ValueError):
+        room.purge(r["id"])
+    assert room.rooms.get(r["id"])["messages"][0]["text"] == "secret" and sess.is_file()
+    room.rooms.set_status(r["id"], "idle")
+    assert room.purge(r["id"]) == {"ok": True, "id": r["id"], "removed": 1}
+    fresh = room.rooms.get(r["id"])
+    assert fresh["messages"] == [] and fresh["brief"] == "keep this brief" and fresh["status"] == "idle"
+    assert not sess.exists()
+    room.bridge_post("admin-bot", "hello bridge")
+    old = room.rooms.get(room.bridge_id)["messages"][-1]["id"]
+    assert room.purge(room.bridge_id)["removed"] == 1
+    view = room.bridge_after(old)
+    assert view["resync"] and view["messages"] == []
+    with pytest.raises(KeyError):
+        room.purge("no-such-room")
+
+
 def test_room_list_ignores_other_json(cfg):
     room = Room(cfg)
     d = room.rooms.dir

@@ -47,6 +47,8 @@ class Api:
             # agents
             ("GET", "/api/agents", lambda q, b: agents.list_agents(self.cfg)),
             ("POST", "/api/agents/launch", lambda q, b: agents.launch(self.cfg, str(b.get("id") or ""), b.get("cwd") or None)),
+            # room transcript: the vault PIN is checked here; the room port itself cannot purge
+            ("POST", "/api/rooms/{id}/purge", lambda q, b, id: self.purge_room(id, b)),
             # stack
             ("GET", "/api/stack/status", lambda q, b: stack.status(self.cfg)),
             ("POST", "/api/stack/off", lambda q, b: {"log": stack.power_off(self.cfg)}),
@@ -140,6 +142,14 @@ class Api:
         gb = 1024 ** 3
         return {"total_gb": round(best[0] / gb, 1) if best else None, "used_gb": round(best[1] / gb, 1) if best else None,
                 "ollama_up": up, "loaded": loaded, "loading": sorted(self.loading)}
+
+    def purge_room(self, rid, b):
+        """Erase one room's transcript. Wrong PIN, a locked-out vault, or a live turn leaves it untouched."""
+        self.v("POST", "/pin-check", {}, b)
+        try:
+            return self.s.room.purge(rid)
+        except KeyError:
+            raise ApiError(404, "no such room") from None
 
     def furnace_load(self, model):
         """The owner turned the Furnace dial: that is the command to load this one model."""

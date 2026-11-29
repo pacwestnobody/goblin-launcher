@@ -286,7 +286,7 @@ document.querySelectorAll("[data-act]").forEach(b => b.addEventListener("click",
 $("#cwd").value = store.get("cwd", ""); $("#cwd").addEventListener("change", e => store.set("cwd", e.target.value.trim()));
 
 /* ---------- the counting room (through /room on this server) ---------- */
-let seatInfo = {}, seated = new Set(store.get("seats", [])), roomId = null, roomBusy = false, shown = new Set();
+let seatInfo = {}, seated = new Set(store.get("seats", [])), roomId = null, roomBusy = false, shown = new Set(), roomEpoch = 0;
 function renderSeats() {
   const chips = [`<span class="seat" style="color:#d9ccb0;border-color:#d9ccb066">You</span>`];
   for (const id of seated) {
@@ -315,7 +315,7 @@ async function loadRoomList() {
   } catch (e) { $("#screen").innerHTML = `<div class="msg"><b style="color:#877968">The Goblin</b><p>The room isn't answering. Is goblin.service running?</p></div>`; }
 }
 function openRoom(id) {
-  roomId = id; store.set("room", id); shown = new Set(); $("#screen").innerHTML = "";
+  roomEpoch++; roomId = id; store.set("room", id); shown = new Set(); $("#screen").innerHTML = "";
   pollRoom();
 }
 $("#roomsel").addEventListener("change", e => openRoom(e.target.value));
@@ -324,14 +324,34 @@ $("#roomnew").addEventListener("click", async () => {
   try { const r = await roomApi("/api/rooms", { brief: "", seats: [...seated], mode: "sequential" }); roomId = null; await loadRoomList(); $("#roomsel").value = r.id; openRoom(r.id); toast("New room open."); }
   catch (e) { toast(e.message); }
 });
+$("#roompurge").addEventListener("click", () => {
+  if (!roomId) return toast("Open a room first.");
+  if (roomBusy) return toast("Wait until the gears stop, then purge.");
+  const name = ($("#roomsel").selectedOptions[0] || {}).textContent || "this room";
+  askPin(`Purge the transcript of ${name.trim()}? Every message in it is erased.`, async p => {
+    const r = await api(`/api/rooms/${encodeURIComponent(roomId)}/purge`, { pin: p });
+    roomEpoch++; shown = new Set(); $("#screen").innerHTML = "";
+    toast(r.removed ? `Transcript purged. ${r.removed} message${r.removed === 1 ? "" : "s"} erased.` : "Transcript purged. It was already empty.");
+    pollRoom();
+  });
+});
 async function pollRoom() {
   if (!roomId) return;
-  let r; try { r = await roomApi(`/api/rooms/${encodeURIComponent(roomId)}`); } catch (e) { return; }
+  const id = roomId, epoch = roomEpoch;
+  let r; try { r = await roomApi(`/api/rooms/${encodeURIComponent(id)}`); } catch (e) { return; }
+  if (id !== roomId || epoch !== roomEpoch) return;
   const scr = $("#screen"), atBottom = scr.scrollHeight - scr.scrollTop - scr.clientHeight < 60;
+  const live = new Set();
+  for (const m of r.messages || []) { if (m.id && m.role !== "system") live.add(m.id); }
+  for (const mid of [...shown]) {
+    if (live.has(mid)) continue;
+    shown.delete(mid);
+    scr.querySelector(`[data-mid="${CSS.escape(mid)}"]`)?.remove();
+  }
   for (const m of r.messages || []) {
     if (shown.has(m.id) || m.role === "system") continue;
     shown.add(m.id);
-    const d = document.createElement("div"); d.className = "msg";
+    const d = document.createElement("div"); d.className = "msg"; d.dataset.mid = m.id;
     const color = m.author_id === "you" ? "#d9ccb0" : (m.color || (seatInfo[m.author_id] || {}).color || "#877968");
     d.innerHTML = `<b style="color:${esc(color)}">${esc(m.author_label || m.author_id)}</b><p></p>`;
     d.querySelector("p").textContent = m.text || "";

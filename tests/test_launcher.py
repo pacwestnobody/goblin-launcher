@@ -59,6 +59,7 @@ def test_page_and_static_files(launcher):
     base, _, _ = launcher
     code, html = call(base, "GET", "/")
     assert code == 200 and b"/static/goblin.js" in html and b"/static/ledger.js" in html
+    assert b'id="roompurge"' in html and b"Purge transcript" in html and b'id="confirm"' in html
     for f in ("goblin.css", "goblin.js", "ledger.js", "img/goblin.webp", "fonts/fonts.css"):
         assert call(base, "GET", f"/static/{f}")[0] == 200, f
     assert call(base, "GET", "/static/../server.py")[0] == 404
@@ -76,6 +77,38 @@ def test_vault_down_is_reported_not_fatal(launcher):
     code, v = call(base, "GET", "/api/vault/status")
     assert code == 200 and v["reachable"] is False
     assert call(base, "POST", "/api/vault/unlock", {"pin": "123456"})[0] == 502
+
+
+def test_purge_transcript_requires_the_vault_pin(launcher, monkeypatch):
+    base, svc, _ = launcher
+    r = svc.room.create("brief", ["sage"])
+    svc.room.rooms.append(r["id"], {"role": "user", "author_id": "you", "text": "secret"})
+    sess = svc.cfg.state / "rooms" / f"{r['id']}.cli-sessions.json"
+    sess.write_text('{"sage": "keep"}')
+    path = f"/api/rooms/{r['id']}/purge"
+
+    assert call(base, "POST", path, {"pin": "246810"})[0] == 502          # vault down: nothing is erased
+    assert svc.room.rooms.get(r["id"])["messages"][0]["text"] == "secret"
+
+    def fake_call(method, vpath, body=None, *, token, pin="", **kw):
+        if vpath == "/pin-check" and pin == "246810":
+            return 200, {"ok": True}
+        return 401, {"error": "wrong PIN"}
+
+    monkeypatch.setattr("goblin.ui.server.vault.call", fake_call)
+    assert call(base, "POST", path, {"pin": "000000"})[0] == 401
+    assert call(base, "POST", f"/room/api/rooms/{r['id']}/purge", {"pin": "246810"})[0] == 404
+    assert svc.room.rooms.get(r["id"])["messages"][0]["text"] == "secret" and sess.is_file()
+
+    svc.room.rooms.set_status(r["id"], "thinking")
+    assert call(base, "POST", path, {"pin": "246810"})[0] == 400
+    assert len(svc.room.rooms.get(r["id"])["messages"]) == 1
+    svc.room.rooms.set_status(r["id"], "idle")
+
+    code, out = call(base, "POST", path, {"pin": "246810"})
+    assert code == 200 and out["removed"] == 1
+    assert svc.room.rooms.get(r["id"])["messages"] == [] and not sess.exists()
+    assert call(base, "POST", "/api/rooms/missing-room/purge", {"pin": "246810"})[0] == 404
 
 
 def test_room_through_the_launcher(launcher):

@@ -96,6 +96,22 @@ class Rooms:
                 room["status"] = status
                 self.save(room)
 
+    def purge(self, rid: str) -> int:
+        """Erase the transcript and this room's CLI seat memory. Refuses while a turn is running."""
+        with self.lock:
+            room = self._load(rid)
+            if room is None:
+                raise KeyError(rid)
+            if room.get("status") == "thinking":
+                raise ValueError("this room is still thinking; wait, then purge")
+            removed = len(room.get("messages") or [])
+            room["messages"] = []
+            room["status"] = "idle"
+            room["updated"] = now()
+            self.save(room)
+            self._file(rid).with_name(f"{rid}.cli-sessions.json").unlink(missing_ok=True)
+            return removed
+
     def listing(self, limit: int = 30) -> list[dict]:
         out = []
         for p in sorted(self._room_files(), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]:

@@ -74,6 +74,7 @@
       <div class="roombar">
         <select id="roomsel" aria-label="Room"></select>
         <button class="iron" id="roomnew" title="Open a new room with the seats below">New room</button>
+        <button class="iron danger" id="roompurge" title="Erase this room's transcript. The vault PIN is required.">Purge transcript</button>
       </div>
       <div class="seats" id="seats"></div>
       <div class="screen" id="screen" aria-live="polite"></div>
@@ -217,7 +218,7 @@
 </div>
 <div class="confirm" id="confirm" hidden>
   <span id="confirmWhat"></span>
-  <input id="confirmPin" type="password" inputmode="numeric" maxlength="6" placeholder="PIN again" aria-label="Vault PIN to confirm" autocomplete="off">
+  <input id="confirmPin" type="password" inputmode="numeric" maxlength="6" placeholder="PIN" aria-label="Vault PIN to confirm" autocomplete="off">
   <button class="brass" id="confirmGo">Do it</button><button class="iron" id="confirmNo">Cancel</button>
 </div>
 <div class="toast" id="toast" role="status"></div>

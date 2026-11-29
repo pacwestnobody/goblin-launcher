@@ -32,6 +32,7 @@ you need to use AI agents seriously on hardware you own:
 - **A vault for lab access.** goblin-vault holds SSH keys and credentials, encrypted, under its own
   system user. Agents ask it to run a command on a lab host; you see the exact command and approve it
   with your PIN (every time, once per session, or always, per host). Agents get the output, never the key.
+  A host signs in with a stored SSH key or a stored password, with host keys pinned.
   Hosts are read-only by default; letting agents change things is a root-only, per-host decision.
 - **Your phone as the remote.** The Android app shows approval requests, unlocks and locks the vault,
   extends the session, and opens a lab menu over SSH (with Termux). Setting up a phone is one button:

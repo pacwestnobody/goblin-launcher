@@ -319,8 +319,9 @@ button.danger { border-color: #e0341c88; color: #f0a090 }
 .modebox input { accent-color: var(--glow) }
 .cwdrow { display: flex; gap: 8px; align-items: center; margin-top: 14px; font-size: 13px; color: var(--muted) }
 .cwdrow input { flex: 1; min-width: 0; max-width: 360px; font-family: var(--f-type); background: #070808; color: var(--paper); border: 1px solid #3a4041; border-radius: 6px; padding: 6px 9px }
-.roombar { display: flex; gap: 8px; margin-bottom: 10px }
-.roombar select { flex: 1; min-width: 0; font-family: var(--f-body); font-size: 14px; background: #070808; color: var(--paper); border: 1px solid #3a4041; border-radius: 6px; padding: 6px 8px }
+.roombar { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center }
+.roombar select { flex: 1; min-width: 140px; font-family: var(--f-body); font-size: 14px; background: #070808; color: var(--paper); border: 1px solid #3a4041; border-radius: 6px; padding: 6px 8px }
+.roombar button { flex: none }
 .popout, .btnlink { text-decoration: none; display: inline-grid; place-items: center }
 button.seat { cursor: pointer; font-family: var(--f-body) }
 button.seat:hover { background: #ffffff10 }

@@ -74,6 +74,10 @@ class Room:
             raise ValueError("pick at least one AI seat")
         return self.rooms.create(brief=brief, seats=["you"] + chosen, mode=mode)
 
+    def purge(self, rid: str) -> dict:
+        """Drop every message in one room. The caller has already checked the vault PIN."""
+        return {"ok": True, "id": rid, "removed": self.rooms.purge(rid)}
+
     def say(self, rid: str, text: str) -> dict:
         room = self.rooms.get(rid)
         if room is None:
