@@ -1,4 +1,5 @@
 """The launcher page's server, end to end on spare ports (no vault, no models, no live room)."""
+import io
 import json
 import threading
 import urllib.error
@@ -144,3 +145,59 @@ def test_agent_socket_context_and_trace(launcher):
     assert r["ok"]
     assert scall("POST", "/v1/end", {"agent": "claude", "session": "s1", "status": "done"}, sock=sock)["saved"]
     assert scall("GET", "/v1/health", sock=sock)["ok"]
+
+
+def test_watch_hook_traces_outside_launches_and_says_nothing(monkeypatch, capsys):
+    """Sessions started outside Goblin are traced for the Librarian, failures included, and never get context."""
+    from goblin.agents import hook
+    sent = []
+    monkeypatch.setattr(hook, "call", lambda m, path, body=None, timeout=0: sent.append((path, body, timeout)) or {"text": "ctx"})
+    monkeypatch.delenv("GOBLIN_LAUNCH", raising=False)
+    monkeypatch.delenv("GOBLIN_AGENT", raising=False)
+
+    def run(argv, data):
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(data)))
+        return hook.main(argv)
+
+    run(["claude"], {"hook_event_name": "PostToolUse", "session_id": "s"})
+    assert sent == []                                                     # plain hook: inert outside launches
+    run(["claude", "--watch-only"], {"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "hi"})
+    assert sent == [] and capsys.readouterr().out == ""                   # watch never adds context
+    run(["claude", "--watch-only"], {"hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash",
+                                     "tool_input": {"command": "systemctl status app"},
+                                     "tool_response": {"stdout": "active", "stderr": ""}})
+    run(["claude", "--watch-only"], {"hook_event_name": "PostToolUseFailure", "session_id": "s", "tool_name": "Bash",
+                                     "tool_input": {"command": "systemctl status app"},
+                                     "error": "Exit code 3\n● app.service failed"})
+    run(["claude", "--watch-only"], {"hook_event_name": "SessionEnd", "session_id": "s", "reason": "exit"})
+    assert [p for p, _, _ in sent] == ["/v1/trace", "/v1/trace", "/v1/end"]
+    assert sent[0][1]["agent"] == "claude-cli" and sent[0][1]["exit"] == 0
+    assert sent[1][1]["exit"] == 3 and "app.service failed" in sent[1][1]["output"]
+    assert all(t <= 3 for _, _, t in sent) and capsys.readouterr().out == ""
+
+    sent.clear()
+    monkeypatch.setenv("GOBLIN_LAUNCH", "1")
+    run(["claude", "--watch-only"], {"hook_event_name": "PostToolUse", "session_id": "s"})
+    assert sent == []                                                     # the launch's own hook traces it
+    run(["grok", "--watch"], {"hook_event_name": "UserPromptSubmit", "session_id": "s", "prompt": "hi"})
+    assert [p for p, _, _ in sent] == ["/v1/context"]                     # grok's file: full inside launches
+
+
+def test_watch_on_and_off_touch_only_goblins_hooks(tmp_path, monkeypatch):
+    from goblin.agents import cli
+    monkeypatch.setattr(cli, "HOME", tmp_path)                            # no ~/.grok here: grok is skipped
+    cfg = config.load(tmp_path / "none.yaml", {"paths": {"state": str(tmp_path / "st")}})
+    cfg.state.mkdir(parents=True, exist_ok=True)
+    settings = tmp_path / "settings.json"
+    mine = {"hooks": [{"type": "command", "command": "notify-send done"}]}
+    settings.write_text(json.dumps({"model": "opus", "hooks": {"SessionEnd": [mine]}}))
+    cli.set_watch(cfg, True, settings)
+    cli.set_watch(cfg, True, settings)                                    # idempotent
+    data = json.loads(settings.read_text())
+    assert data["model"] == "opus" and cli.watching(cfg)
+    assert data["hooks"]["SessionEnd"][0] == mine and len(data["hooks"]["SessionEnd"]) == 2
+    for event in ("PostToolUse", "PostToolUseFailure", "SessionEnd"):
+        assert "--watch-only" in data["hooks"][event][-1]["hooks"][0]["command"]
+    cli.set_watch(cfg, False, settings)
+    assert json.loads(settings.read_text()) == {"model": "opus", "hooks": {"SessionEnd": [mine]}}
+    assert not cli.watching(cfg)

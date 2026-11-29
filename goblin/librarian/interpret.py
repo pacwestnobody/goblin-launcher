@@ -122,6 +122,134 @@ def _failed(rec) -> bool:
     return rec.get("exit") not in (0, None)
 
 
+# ---- the same checks in the forms agents actually type ------------------------------------
+# Agents add flags (`-l`, `--no-pager`, `-c 3`), drop scheme or trailing slash, and chain commands.
+# A check found this way counts only when the call's exit code is that check's own exit code:
+# the whole call is the check, or the check is the last command of a `;` chain, or every command
+# of an `&&` chain passed. Never through a pipe or `||`, where the exit belongs to something else.
+_VALUE_FLAGS = {"ping": {"-c", "-W", "-w", "-i", "-s", "-I", "-t"},
+                "curl": {"-m", "--max-time", "-A", "-H", "-o", "-w", "-X", "-d", "--connect-timeout", "-u", "-e"},
+                "dig": {"-p", "-t", "-c"}, "systemctl": {"-n", "--lines", "-o", "--output", "-H", "--host"}}
+
+
+def _segments(cmd: str) -> tuple[list[list[str]], str] | None:
+    """Split a command into its commands and say how they are joined ('', ';' or '&&'); None if a pipe,
+    `||`, a subshell or anything else would make the exit code belong to something other than a check."""
+    try:
+        if "<<" in cmd:                                   # a heredoc: the exit belongs to whatever reads it
+            return None
+        bare = re.sub(r"(?<!\S)(?:\d|&)?>>?&?\s*(?:\d\b|\S+)", " ", cmd)   # redirections: 2>&1, 2>/dev/null, >out
+        lex = shlex.shlex(bare.replace("\n", " ; "), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return None
+    segs, cur, joins = [], [], set()
+    for t in toks:
+        if t in (";", "&&"):
+            if cur:
+                segs.append(cur)
+            cur = []
+            joins.add(t)
+        elif t in ("|", "||", "|&", "&", "(", ")", "`") or t.startswith("$("):
+            return None
+        elif t and set(t) <= set("<>&"):
+            return None                                   # a redirection the cleanup above did not understand
+        else:
+            cur.append(t)
+    if cur:
+        segs.append(cur)
+    segs = [s for s in segs if s]
+    if len(joins) > 1:
+        return None
+    return segs, (joins.pop() if joins else "")
+
+
+def _positional(words: list[str], tool: str) -> list[str]:
+    vals, out, skip = _VALUE_FLAGS.get(tool, set()), [], False
+    for w in words[1:]:
+        if skip:
+            skip = False
+        elif w in vals:
+            skip = True
+        elif not w.startswith("-"):
+            out.append(w)
+    return out
+
+
+def _loose_one(words: list[str], reads: dict) -> tuple[str, list[str]] | None:
+    """(read_id, args) for one command that is an allowlisted check in another spelling."""
+    while words and (words[0] == "sudo" or re.fullmatch(r"\w+=\S*", words[0])):
+        words = words[1:]
+    if not words:
+        return None
+    tool, pos = words[0].rsplit("/", 1)[-1], None
+    hit = None
+    if tool == "systemctl":
+        pos = _positional(words, tool)
+        if len(pos) == 2 and pos[0] == "status":
+            hit = ("systemctl_user_status" if "--user" in words else "systemctl_status", [pos[1]])
+    elif tool == "ping":
+        pos = _positional(words, tool)
+        if len(pos) == 1:
+            hit = ("ping_once", pos)
+    elif tool == "curl":
+        pos = _positional(words, tool)
+        if len(pos) == 1:
+            url = pos[0]
+            m = re.fullmatch(r"http://127\.0\.0\.1:(\d+)/api/tags", url)
+            if m:
+                hit = ("ollama_tags", [m.group(1)])
+            elif url.startswith("https://"):
+                host = url[8:]
+                if re.fullmatch(r"[\w.-]+(:\d+)?/?", host):
+                    hit = ("https_page", [host.rstrip("/")])
+            else:
+                rest = url[7:] if url.startswith("http://") else url
+                if re.fullmatch(r"[\w.-]+(:\d+)?(/\S*)?", rest) and "." in rest.split("/")[0]:
+                    hit = ("http_get", [rest])
+    elif tool == "dig":
+        pos = _positional(words, tool)
+        server = [w for w in pos if w.startswith("@")]
+        names = [w for w in pos if not w.startswith("@") and not w.startswith("+")]
+        if len(server) == 1 and len(names) == 1:
+            hit = ("dns_query", [server[0][1:], names[0]])
+    elif re.fullmatch(r"python3(\.\d+)?", tool) and len(words) >= 3:
+        if words[1] == "-c":
+            m = re.fullmatch(r"\s*import\s+([A-Za-z_][\w.]*)\s*(;.*)?", words[2], re.S)
+            if m and len(words) == 3:
+                hit = ("py_import", [m.group(1)])
+        elif words[1:4] == ["-m", "pip", "show"] and len(words) == 5:
+            hit = ("pip_show", [words[4]])
+    elif tool in ("pip", "pip3") and len(words) == 3 and words[1] == "show":
+        hit = ("pip_show", [words[2]])
+    if not hit or hit[0] not in reads:
+        return None
+    spec = reads[hit[0]]
+    if spec.get("trivial") or spec.get("target", "local") not in ("local", "job"):
+        return None
+    return hit
+
+
+def match_check(cmd: str, exit_code, reads: dict) -> tuple[str, list[str]] | None:
+    """The allowlisted check this call's exit code belongs to, exact or in another spelling."""
+    exact = match_read(cmd, reads)
+    if exact:
+        return exact
+    split = _segments(cmd)
+    if not split:
+        return None
+    segs, join = split
+    if len(segs) == 1 or join == ";":
+        return _loose_one(segs[-1], reads)
+    if join == "&&" and exit_code == 0:                   # every command passed, the last check among them
+        for words in reversed(segs):
+            hit = _loose_one(words, reads)
+            if hit:
+                return hit
+    return None
+
+
 def interpret(records: list[dict], cfg) -> dict | None:
     """
     Work out kind, key, fork and finish for a terminal session. Returns
@@ -134,7 +262,7 @@ def interpret(records: list[dict], cfg) -> dict | None:
     calls = [dict(r) for r in records if r.get("kind") == "call"]
     for c in calls:
         cmd = command_of(c)
-        hit = match_read(cmd, reads) if cmd else None
+        hit = match_check(cmd, c.get("exit"), reads) if cmd else None
         if hit:
             c["read_id"], c["read_args"] = hit
     # every check signature: the same read with the same arguments, in order

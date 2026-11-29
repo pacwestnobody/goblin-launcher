@@ -1,10 +1,13 @@
 """Grok Build and Claude Code: terminal launches, headless room/bridge turns, and their wiring.
 
-Wiring (nothing global changes for ordinary sessions):
+Wiring (nothing global changes for ordinary sessions unless the owner runs `goblin watch on`):
   Grok Build   one hook file ~/.grok/hooks/goblin.json, inert unless GOBLIN_LAUNCH=1 (set only by
                us), because Grok has no per-launch hook option. Its MCP server entry
                [mcp_servers.goblin] in ~/.grok/config.toml is written by the installer.
   Claude Code  per-launch --settings (hooks) and --mcp-config files in the state dir.
+  goblin watch on   sessions started outside Goblin are traced too, for the Librarian's card
+               candidates: trace only, nothing is added to their prompts. Grok's hook file gets
+               --watch; Claude Code's ~/.claude/settings.json gets --watch-only hooks.
 Room seats run the real CLI headless with one session per room, so each remembers the room.
 """
 from __future__ import annotations
@@ -35,22 +38,66 @@ def grok_rules(cfg) -> str:
 
 
 # ---- wiring -------------------------------------------------------------------------
-def _hook_cmd(agent: str) -> str:
-    return f"{shlex.quote(sys.executable)} -m goblin.agents.hook {agent}"
+def _hook_cmd(agent: str, flag: str = "") -> str:
+    return f"{shlex.quote(sys.executable)} -m goblin.agents.hook {agent}" + (f" {flag}" if flag else "")
 
 
-def _hooks(agent: str) -> dict:
-    entry = lambda t: [{"hooks": [{"type": "command", "command": _hook_cmd(agent), "timeout": t}]}]  # noqa: E731
-    return {"hooks": {"UserPromptSubmit": entry(30), "PostToolUse": entry(15), "SessionEnd": entry(10)}}
+def _hooks(agent: str, flag: str = "") -> dict:
+    entry = lambda t: [{"hooks": [{"type": "command", "command": _hook_cmd(agent, flag), "timeout": t}]}]  # noqa: E731
+    return {"hooks": {"UserPromptSubmit": entry(30), "PostToolUse": entry(15), "PostToolUseFailure": entry(15),
+                      "SessionEnd": entry(10)}}
 
 
-def ensure_grok_hook() -> Path:
+WATCH_FILE = "watch-sessions"
+CLAUDE_USER_SETTINGS = HOME / ".claude" / "settings.json"
+
+
+def watching(cfg) -> bool:
+    return (cfg.state / WATCH_FILE).is_file()
+
+
+def ensure_grok_hook(cfg=None) -> Path:
     path = HOME / ".grok" / "hooks" / "goblin.json"
-    want = json.dumps(_hooks("grok"), indent=2) + "\n"
+    want = json.dumps(_hooks("grok", "--watch" if cfg is not None and watching(cfg) else ""), indent=2) + "\n"
     if not path.is_file() or path.read_text() != want:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(want)
     return path
+
+
+def _is_ours(entry: dict) -> bool:
+    return any("goblin.agents.hook" in str(h.get("command", "")) for h in entry.get("hooks") or [])
+
+
+def set_watch(cfg, on: bool, settings: Path | None = None) -> dict:
+    """Turn session watching on or off: Claude Code's user settings and Grok's hook file. Idempotent;
+    only Goblin's own hook entries are added or removed, everything else in the settings file is kept."""
+    settings = settings or CLAUDE_USER_SETTINGS
+    flag = cfg.state / WATCH_FILE
+    if on:
+        flag.write_text("on\n")
+    else:
+        flag.unlink(missing_ok=True)
+    data = json.loads(settings.read_text()) if settings.is_file() else {}
+    hooks = data.get("hooks") or {}
+    for event in ("PostToolUse", "PostToolUseFailure", "SessionEnd"):
+        kept = [e for e in hooks.get(event) or [] if not _is_ours(e)]
+        if on:
+            kept.append({"hooks": [{"type": "command", "command": _hook_cmd("claude", "--watch-only"), "timeout": 5}]})
+        if kept:
+            hooks[event] = kept
+        else:
+            hooks.pop(event, None)
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    tmp = settings.with_suffix(".goblin-tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, settings)
+    grok = ensure_grok_hook(cfg) if (HOME / ".grok").is_dir() else None
+    return {"watching": on, "claude_settings": str(settings), "grok_hook": str(grok) if grok else None}
 
 
 def claude_files(cfg) -> tuple[Path, Path]:
@@ -81,7 +128,7 @@ def headless(cfg, which: str, prompt: str, *, agent_id: str, session: str | None
         if session:
             argv += ["--session-id", session] if first else ["--resume", session]
     else:
-        ensure_grok_hook()
+        ensure_grok_hook(cfg)
         model = model or (cfg.get("cli_agents") or {}).get("grok", {}).get("default_model") or "grok-4.7"
         env["GROK_DEFAULT_MODEL"] = model
         argv = [str(bin_of(cfg, "grok")), "-m", model, "--always-approve", "--rules", grok_rules(cfg), *(extra or [])]

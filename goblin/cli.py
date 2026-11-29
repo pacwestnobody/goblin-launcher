@@ -9,6 +9,7 @@
   goblin bridge-wake                wake CLI agents for phone-bridge posts (goblin-bridge-wake.service)
   goblin phone setup                guided: install the app on a phone over USB and pair it
   goblin librarian ...              Path Librarian: cards, shelf, report, mode, models (see --help)
+  goblin watch on | off | status    trace Claude Code / Grok sessions started outside Goblin too
 """
 from __future__ import annotations
 
@@ -131,6 +132,13 @@ def main(argv=None) -> int:
     if cmd == "bridge-wake":
         from .bridge import wake_main
         return wake_main()
+    if cmd == "watch":
+        from .agents import cli
+        if rest[:1] in (["on"], ["off"]):
+            print(json.dumps(cli.set_watch(cfg, rest[0] == "on")))
+        else:
+            print("watching sessions started outside Goblin" if cli.watching(cfg) else "only Goblin's own launches are traced")
+        return 0
     if cmd == "agents":
         from .agents import cli
         for a in cli.list_agents(cfg):
