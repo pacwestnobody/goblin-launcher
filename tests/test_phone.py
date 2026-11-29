@@ -80,3 +80,54 @@ def test_certificate_pin_matches_what_is_served(setup):
     der = ssl.PEM_cert_to_DER_cert(ssl.get_server_certificate(("127.0.0.1", port)))
     assert hashlib.sha256(der).hexdigest() == phone.cert_sha256(cfg)
     tls.shutdown()
+
+
+def _tls_health(port, timeout=5):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    with urllib.request.urlopen(f"https://127.0.0.1:{port}/health", context=ctx, timeout=timeout) as r:
+        return r.status
+
+
+def _hung_up(s, wait=3):
+    """True once the server closes the socket (it may send a TLS alert first)."""
+    s.settimeout(wait)
+    try:
+        while s.recv(1024):
+            pass
+        return True
+    except ConnectionResetError:
+        return True
+    except TimeoutError:
+        return False
+
+
+def test_stalled_client_does_not_block_others(setup):
+    """A phone that drops mid-handshake (mobile data, WireGuard roaming) must not stop the listener.
+
+    2026-11-29: one connection sat in the TLS handshake for 11 hours, the accept loop waited on it,
+    and the app reported that it could not see the PC while SSH still worked.
+    """
+    import socket
+    import time
+    _, _, make = setup
+    cfg, _, srv = make(["127.0.0.0/8"])
+    srv.shutdown()
+    cfg["phone"].update(bind="127.0.0.1", port=0, handshake_timeout=1)
+    tls = phone.start(cfg)
+    port = tls.server_address[1]
+    stalled = [socket.create_connection(("127.0.0.1", port)) for _ in range(3)]  # connect, never say hello
+    stalled.append(socket.create_connection(("127.0.0.1", port)))
+    stalled[-1].sendall(b"\x16\x03\x01\x00\xff")                              # half a ClientHello
+    try:
+        t0 = time.monotonic()
+        assert _tls_health(port) == 200
+        assert time.monotonic() - t0 < 1, "served while the stalled handshakes were still open"
+        time.sleep(1.5)                                                         # past handshake_timeout
+        for s in stalled:                                                       # the server hung up on each
+            assert _hung_up(s)
+        assert _tls_health(port) == 200
+    finally:
+        for s in stalled:
+            s.close()
+        tls.shutdown()

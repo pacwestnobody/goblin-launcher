@@ -29,7 +29,7 @@ from .vault import client as vault
 PKG = "com.goblin.launcher"
 GET_ROUTES = {"/health", "/status", "/approvals"}
 POST_ROUTES = {"/lock", "/extend", "/unlock", "/phone/unlock", "/phone/check"}
-DEFAULTS = {"enabled": False, "bind": "0.0.0.0", "port": 8771,
+DEFAULTS = {"enabled": False, "bind": "0.0.0.0", "port": 8771, "handshake_timeout": 20,
             "allow": ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "127.0.0.1/32"]}
 _CTX: ssl.SSLContext | None = None
 
@@ -114,6 +114,39 @@ def make_handler(cfg):
     return H
 
 
+class TLSServer(ThreadingHTTPServer):
+    """HTTPS where each connection does its TLS handshake in its own thread, under a timeout.
+
+    Wrapping the listening socket instead puts the handshake inside accept(), on the one thread
+    that serves every connection. A phone that drops mid-handshake (mobile data, WireGuard
+    roaming) then holds that thread with no timeout, and nothing else is accepted: the app says it
+    cannot see the PC while SSH, a different service, still works.
+    """
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, addr, handler, ctx: ssl.SSLContext, timeout: float):
+        self.ctx, self.io_timeout = ctx, timeout
+        super().__init__(addr, handler)
+
+    def finish_request(self, request, client_address):
+        request.settimeout(self.io_timeout)        # handshake, request read and response write
+        try:
+            tls = self.ctx.wrap_socket(request, server_side=True)
+        except OSError:                            # ssl.SSLError, TimeoutError and resets are all OSError
+            return
+        try:
+            super().finish_request(tls, client_address)
+        finally:
+            tls.close()
+
+    def handle_error(self, request, client_address):
+        import sys
+        if isinstance(sys.exc_info()[1], OSError):  # the phone went away mid-request: not a server fault
+            return
+        super().handle_error(request, client_address)
+
+
 def start(cfg) -> ThreadingHTTPServer:
     global _CTX
     s = settings(cfg)
@@ -121,9 +154,7 @@ def start(cfg) -> ThreadingHTTPServer:
     ctx = _CTX = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(str(cert), str(key))
-    srv = ThreadingHTTPServer((s["bind"], int(s["port"])), make_handler(cfg))
-    srv.daemon_threads = True
-    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    srv = TLSServer((s["bind"], int(s["port"])), make_handler(cfg), ctx, float(s["handshake_timeout"]))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print(f"phone: https://{s['bind']}:{s['port']}/  certificate {cert_sha256(cfg)[:16]}…", flush=True)
     return srv
