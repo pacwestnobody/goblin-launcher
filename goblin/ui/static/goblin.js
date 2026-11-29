@@ -500,7 +500,19 @@ document.querySelectorAll("#workshop .ws-tabs button").forEach(b => b.addEventLi
   loadWorkshop(b.dataset.ws);
 }));
 let confirmFn = null;
-function askPin(what, fn) { confirmFn = fn; $("#confirmWhat").textContent = what + " Enter your PIN to confirm."; $("#confirm").hidden = false; $("#confirmPin").value = ""; $("#confirmPin").focus(); }
+function placeConfirm() {
+  // Just under the header, over the Counting Room when it sits beside the dials; centered otherwise.
+  const c = $("#confirm").style, head = $("header.top").getBoundingClientRect(), room = $(".plate.room").getBoundingClientRect();
+  c.setProperty("--ct", Math.max(12, head.bottom + 10) + "px");
+  if (room.width && room.left > window.innerWidth * 0.3) {
+    c.setProperty("--cl", room.left + "px"); c.setProperty("--cw", room.width + "px"); c.setProperty("--cx", "0");
+  } else {
+    const v = window.visualViewport || { offsetLeft: 0, width: window.innerWidth };  // the part of the page actually on screen
+    const w = Math.min(720, v.width - 24);
+    c.setProperty("--cl", v.offsetLeft + (v.width - w) / 2 + "px"); c.setProperty("--cw", w + "px"); c.setProperty("--cx", "0");
+  }
+}
+function askPin(what, fn) { confirmFn = fn; $("#confirmWhat").textContent = what + " Enter your PIN to confirm."; placeConfirm(); $("#confirm").hidden = false; $("#confirmPin").value = ""; $("#confirmPin").focus(); }
 function closeConfirm() { $("#confirm").hidden = true; confirmFn = null; }
 $("#confirmNo").addEventListener("click", closeConfirm);
 $("#confirmGo").addEventListener("click", async () => {
